@@ -21,11 +21,12 @@ const newestFirst = (items, date) => items.slice().sort((a, b) => (date(b) || 0)
  * A provider that speaks the OpenAI Chat Completions format at `baseUrl`.
  * `tune(model)` returns provider-specific request fields that keep translation
  * fast; they are dropped automatically if the API rejects them. `limits`
- * overrides how much the translator sends at once (see translate.js).
+ * overrides how much the translator sends at once (see translate.js), and
+ * `temperature`, if given, goes with every request.
  */
 function compatible({
   label, name = label, group = 'compatible', baseUrl = '', keyUrl = '', keyPlaceholder = 'API 키', keyOptional = false,
-  models = [], limits, tune,
+  models = [], limits, temperature, tune,
 }) {
   return {
     label,
@@ -45,6 +46,7 @@ function compatible({
         model,
         stream: true,
         messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }],
+        ...(temperature !== undefined && { temperature }),
         ...(tuned && tune?.(model)),
       };
       return {
@@ -256,6 +258,9 @@ export const PROVIDERS = {
     keyOptional: true,
     // Local models often run with a short context window, answering one request at a time.
     limits: { batchChars: 3000, concurrency: 1, glossaryChars: 16_000 },
+    // Servers default to a chat temperature (often 0.8 to 1.0), at which small and
+    // heavily quantized models drift into other scripts mid-word.
+    temperature: 0.3,
     // Qwen-style models think at length before answering unless told not to; translation needs no thinking.
     tune: () => ({ chat_template_kwargs: { enable_thinking: false } }),
   }),

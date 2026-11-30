@@ -2,7 +2,8 @@
 // they stream in. A full run first asks for a glossary of the paper's key terms,
 // and every page is then translated with it, so a term reads the same throughout.
 // Each request also carries some context (the abstract, the section, the paragraph
-// before), and a translation that slips into another script is asked for once more.
+// before), and a translation or glossary entry that slips into another script is
+// asked for once more, with the stray words pointed out.
 
 import { PROVIDERS, streamCompletion } from './llm.js';
 
@@ -16,20 +17,69 @@ const GLOSSARY_MAX_TERMS = 40;
 const MARKER = /\[\[\s*(p\d+)\s*\]\]/g;
 const ROLE_NAMES = { title: 'title', heading: 'heading', caption: 'caption', list: 'list item' };
 
-// Scripts that don't belong in a translation into each language, unless the source has them too.
-const FOREIGN_SCRIPTS = {
-  Korean: /[\u3040-\u30FF\u4E00-\u9FFF]/g, // kana, CJK ideographs
-  Japanese: /[\uAC00-\uD7A3]/g, // hangul
-  'Simplified Chinese': /[\u3040-\u30FF\uAC00-\uD7A3]/g,
-  'Traditional Chinese': /[\u3040-\u30FF\uAC00-\uD7A3]/g,
+// Scripts a model can slip into mid-word (Qwen-style models into Chinese, for one).
+// Each language keeps its own; letters of the others are a flaw unless the source has them too.
+const SCRIPTS = {
+  Han: /\p{Script=Han}/gu,
+  Kana: /[\p{Script=Hiragana}\p{Script=Katakana}]/gu,
+  Hangul: /\p{Script=Hangul}/gu,
+  Cyrillic: /\p{Script=Cyrillic}/gu,
 };
-const CJK_SCRIPTS = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7A3]/g; // for languages written in Latin script
+const OWN_SCRIPTS = {
+  Korean: ['Hangul'],
+  Japanese: ['Han', 'Kana'],
+  'Simplified Chinese': ['Han'],
+  'Traditional Chinese': ['Han'],
+};
+
+const countMatches = (text, pattern) => text.match(pattern)?.length ?? 0;
+
+/** How many letters of `text` are in a script that neither `language` nor `source` uses. */
+function strayLetters(text, source, language) {
+  const own = OWN_SCRIPTS[language] ?? [];
+  let count = 0;
+  for (const [script, pattern] of Object.entries(SCRIPTS)) {
+    if (!own.includes(script) && !countMatches(source, pattern)) count += countMatches(text, pattern);
+  }
+  return count;
+}
+
+/** The words of `text` with such letters, to point out when asking again. */
+function strayWords(text, source, language) {
+  const words = text.split(/\s+/).filter(word => strayLetters(word, source, language));
+  return [...new Set(words)].slice(0, 10).map(word => (word.length > 30 ? `${word.slice(0, 30)}…` : word));
+}
+
+const quoteAll = words => words.map(word => `"${word}"`).join(', ');
+
+// Korean was once written with Chinese characters, so models may take them for
+// Korean; the language's name alone doesn't rule them out.
+const SCRIPT_NOTES = { Korean: 'Hangul (Chinese characters only where the original has them)' };
+const scriptNote = language => (SCRIPT_NOTES[language] ? `, in ${SCRIPT_NOTES[language]}` : '');
+
+const isTruncated = (source, translation) => source.length >= 300 && translation.length < source.length * 0.15;
 
 const limitsFor = settings => ({ ...LIMITS, ...PROVIDERS[settings.provider]?.limits });
 
+/** One request with a run's settings; resolves to the whole reply. */
+function ask(settings, system, prompt, signal) {
+  const { provider, keys, models, baseUrls } = settings;
+  return streamCompletion({
+    provider,
+    apiKey: keys[provider],
+    model: models[provider],
+    baseUrl: baseUrls[provider],
+    system,
+    prompt,
+    signal,
+    onText: () => {},
+  });
+}
+
 const readerNotes = notes => (notes.trim() ? `\n\nInstructions from the reader, which take precedence:\n${notes.trim()}` : '');
 
-export function buildPrompt(paragraphs, { title, language, notes, glossary, context = {} }) {
+/** `retryNote` says what went wrong when a paragraph is asked for again. */
+export function buildPrompt(paragraphs, { title, language, notes, glossary, context = {}, retryNote = '' }) {
   const terms = glossary?.length
     ? `\n\nUse these translations of the paper's key terms throughout:\n${glossary.map(g => `- ${g.term}: ${g.translation}`).join('\n')}`
     : '';
@@ -38,7 +88,7 @@ export function buildPrompt(paragraphs, { title, language, notes, glossary, cont
 - Translate faithfully and completely in a natural academic register. Do not summarize, explain or add notes.
 - Keep formulas, symbols, variable names, citations such as [12] or (Smith et al., 2020), URLs and code exactly as they are. Subscripts and superscripts are written _{…} and ^{…}; keep them as they are.
 - Use the established ${language} term for technical terms; if there is none, keep the English term.
-- Write in ${language} only. Apart from technical terms kept in English, do not switch to another language or script mid-sentence.
+- Write in ${language} only${scriptNote(language)}. Apart from technical terms kept in English, do not switch to another language or script mid-sentence.
 - Translate a heading as a heading and keep its number; a caption with its label and number (Fig. 3, Table II) in the usual ${language} form; a list item as a list item.
 - The text was extracted from a PDF, so it can contain stray formula symbols or footnote marks. Translate what the author meant and leave such symbols as they are.
 - Context given for reference (the abstract, the current section, the paragraph just before) only helps you resolve references and keep the tone. Do not translate it.
@@ -57,6 +107,7 @@ export function buildPrompt(paragraphs, { title, language, notes, glossary, cont
   if (reference.length) parts.push(`For reference only:\n${reference.join('\n')}`);
   const roles = paragraphs.filter(p => ROLE_NAMES[p.role]).map(p => `${p.id} ${ROLE_NAMES[p.role]}`);
   if (roles.length) parts.push(`Not running text: ${roles.join('; ')}`);
+  if (retryNote) parts.push(retryNote);
   parts.push(`Translate:\n\n${paragraphs.map(p => `[[${p.id}]]\n${p.text}`).join('\n\n')}`);
   return { system, prompt: parts.join('\n\n') };
 }
@@ -91,28 +142,54 @@ function sectionOf(doc, index) {
   return [parent, doc[i]].filter(Boolean).map(p => p.text.slice(0, 100)).join(' > ');
 }
 
-/** Asks for the paper's key terms, each with its translation and a short note. */
+/**
+ * Asks for the paper's key terms, each with its translation and a short note.
+ * A glossary term spreads to every paragraph that uses it, so entries that slip
+ * into another script are asked for once more, and left out if still wrong.
+ */
 export async function makeGlossary({ paragraphs, title, settings, signal }) {
-  const { provider, keys, models, baseUrls, language, notes } = settings;
+  const { language, notes } = settings;
   const system = `You build a glossary for readers of an academic paper.
 
 - Pick the paper's key technical terms, at most ${GLOSSARY_MAX_TERMS}: concepts, methods, named models and datasets, metrics. Skip everyday words.
 - Give each the established ${language} translation used in the field. If the field usually keeps the English term, keep it.
-- Add a short note, under 20 words, on what the term means in this paper. Write the notes entirely in ${language}.
+- Add a short note, under 20 words, on what the term means in this paper.
+- Write the translations and notes in ${language} only${scriptNote(language)}. Apart from terms kept in English, use no words or letters of another language or script.
 - Reply with only a JSON array, in order of first appearance:
 [{"term": "...", "translation": "...", "note": "..."}]${readerNotes(notes)}`;
   const text = paragraphs.map(p => p.text).join('\n\n').slice(0, limitsFor(settings).glossaryChars);
-  const reply = await streamCompletion({
-    provider,
-    apiKey: keys[provider],
-    model: models[provider],
-    baseUrl: baseUrls[provider],
-    system,
-    prompt: (title ? `Paper: ${title}\n\n` : '') + text,
-    signal,
-    onText: () => {},
+  const glossary = parseGlossary(await ask(settings, system, (title ? `Paper: ${title}\n\n` : '') + text, signal));
+  return fixGlossary(glossary, settings, signal);
+}
+
+/** Entries whose translation or note has letters of another script get one more try; what is still wrong goes. */
+async function fixGlossary(glossary, settings, signal) {
+  const { language, notes } = settings;
+  const isFlawed = g => strayLetters(`${g.translation}\n${g.note}`, g.term, language) > 0;
+  const flawed = glossary.filter(isFlawed);
+  if (!flawed.length) return glossary;
+  const system = `You correct a glossary for readers of an academic paper. In each entry you are given, the words under "wrong" have letters of another language or script that slipped into the ${language} text.
+
+- Rewrite each translation and note in ${language} only${scriptNote(language)}, keeping its meaning. Terms the field keeps in English may stay in English.
+- Keep each term exactly as given.
+- Reply with only a JSON array of the corrected entries, in the given order, without "wrong":
+[{"term": "...", "translation": "...", "note": "..."}]${readerNotes(notes)}`;
+  const entries = flawed.map(g => ({ ...g, wrong: strayWords(`${g.translation}\n${g.note}`, g.term, language) }));
+  let fixes = [];
+  try {
+    fixes = parseGlossary(await ask(settings, system, JSON.stringify(entries, null, 1), signal));
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    // No corrections then; the flawed entries are trimmed below.
+  }
+  const fixed = new Map(fixes.filter(g => !isFlawed(g)).map(g => [g.term.toLowerCase(), g]));
+  return glossary.flatMap(g => {
+    if (!isFlawed(g)) return [g];
+    const fix = fixed.get(g.term.toLowerCase());
+    if (fix) return [{ ...fix, term: g.term }];
+    // A sound translation is worth keeping without its note.
+    return strayLetters(g.translation, g.term, language) ? [] : [{ ...g, note: '' }];
   });
-  return parseGlossary(reply);
 }
 
 /** The entries of a glossary reply, allowing for code fences or words around the JSON. */
@@ -121,7 +198,15 @@ export function parseGlossary(reply) {
   try {
     items = JSON.parse(reply.slice(reply.indexOf('['), reply.lastIndexOf(']') + 1));
   } catch {
-    throw new Error('용어집 응답을 읽지 못했습니다.');
+    // One malformed entry (a stray quote, a missing comma) shouldn't cost the others.
+    items = Array.from(reply.matchAll(/\{[^{}]*\}/g), m => {
+      try {
+        return JSON.parse(m[0]);
+      } catch {
+        return null;
+      }
+    });
+    if (!items.some(Boolean)) throw new Error('용어집 응답을 읽지 못했습니다.');
   }
   const seen = new Set();
   return (Array.isArray(items) ? items : [])
@@ -298,17 +383,31 @@ export class Translator extends EventTarget {
 
   /** How wrong a translation looks: letters in a script foreign to it, or far too short for its source. */
   flaws(source, translation) {
-    const foreign = FOREIGN_SCRIPTS[this.settings.language] ?? CJK_SCRIPTS;
-    const count = text => (text.match(foreign) || []).length;
-    const stray = count(source) ? 0 : count(translation);
-    const truncated = source.length >= 300 && translation.length < source.length * 0.15;
-    return stray + (truncated ? 1000 : 0);
+    return strayLetters(translation, source, this.settings.language) + (isTruncated(source, translation) ? 1000 : 0);
+  }
+
+  /**
+   * What was wrong with a paragraph's first translation, said when asking again:
+   * a model that chose a word in another script tends to choose it again unless told.
+   */
+  retryNote(source, earlier) {
+    const { language } = this.settings;
+    const words = strayWords(earlier, source, language);
+    return [
+      words.length && `An earlier translation of this paragraph used another script in ${quoteAll(words)}. This time write those words in ${language}${scriptNote(language)}, or keep the English term.`,
+      isTruncated(source, earlier) && 'An earlier translation of this paragraph stopped partway. Translate all of it.',
+    ].filter(Boolean).join('\n');
   }
 
   async translate(batch) {
     const { provider, keys, models, baseUrls, language, notes } = this.settings;
     const { system, prompt } = buildPrompt(batch.paras, {
-      title: this.title, language, notes, glossary: this.glossary, context: this.contextFor(batch),
+      title: this.title,
+      language,
+      notes,
+      glossary: this.glossary,
+      context: this.contextFor(batch),
+      retryNote: batch.earlier ? this.retryNote(batch.paras[0].text, batch.earlier) : '',
     });
     const parser = new MarkerParser(batch.paras.map(p => p.id));
     for (const p of batch.paras) this.working.add(p.id);
