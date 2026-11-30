@@ -429,7 +429,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .settings form { display: grid; gap: 16px; padding: 22px 24px 20px; }
 .settings h2 { margin: 0; font-size: 18px; }
 
-.field { display: grid; gap: 6px; min-width: 0; }
+.field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
 
 .field-label {
   display: flex;
@@ -442,6 +442,20 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .field-label a:hover { text-decoration: underline; }
 .optional { color: var(--muted); font-weight: 400; }
 .field-hint { margin: 0; color: var(--muted); font-size: 12px; }
+
+.local-help { color: var(--muted); font-size: 12px; line-height: 1.6; }
+.local-help summary { width: fit-content; color: var(--accent); cursor: pointer; }
+.local-help p, .local-help ul { margin: 6px 0 0; }
+.local-help ul { padding-left: 18px; }
+.local-help b { color: var(--text); font-weight: 600; }
+.local-help code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: 11.5px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
 
 .row { display: flex; gap: 6px; }
 .row input, .row select { flex: 1; min-width: 0; }

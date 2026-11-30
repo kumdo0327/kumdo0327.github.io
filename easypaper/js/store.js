@@ -23,7 +23,7 @@ const DEFAULTS = {
   provider: 'anthropic',
   models: Object.fromEntries(Object.entries(PROVIDERS).map(([id, p]) => [id, p.models[0] || ''])),
   // API addresses of the OpenAI-compatible providers, editable in the settings.
-  baseUrls: Object.fromEntries(Object.entries(PROVIDERS).filter(([, p]) => p.group === 'compatible').map(([id, p]) => [id, p.baseUrl])),
+  baseUrls: Object.fromEntries(Object.entries(PROVIDERS).filter(([, p]) => p.compatible).map(([id, p]) => [id, p.baseUrl])),
   language: 'Korean',
   notes: '',
   rememberKeys: true,

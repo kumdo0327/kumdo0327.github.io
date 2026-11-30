@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>EasyPaper</title>
-  <meta name="description" content="논문 PDF를 열고 문단에 마우스를 올리면 그 문단의 번역이 보이는 뷰어. Claude, OpenAI, Gemini, MiniMax 등 OpenAI 호환 API를 브라우저에서 바로 호출합니다.">
+  <meta name="description" content="논문 PDF를 열고 문단에 마우스를 올리면 그 문단의 번역이 보이는 뷰어. Claude, OpenAI, Gemini, MiniMax 등 OpenAI 호환 API와 Ollama 같은 로컬 서버를 브라우저에서 바로 호출합니다.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='5' y='2' width='22' height='28' rx='5' fill='%232f6fed'/%3E%3Crect x='10' y='9' width='12' height='2.6' rx='1.3' fill='%23fff'/%3E%3Crect x='10' y='14.7' width='12' height='2.6' rx='1.3' fill='%23fff' opacity='.65'/%3E%3Crect x='10' y='20.4' width='8' height='2.6' rx='1.3' fill='%23fff' opacity='.65'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css"
         integrity="sha384-GIdEBaqGN9mNkDkMkzMHW8EKUqtpPIe/sLj1X7DIrnc9uPtLROJgmuDlh+3rBw0j" crossorigin="anonymous">
@@ -124,12 +124,25 @@
 
       <div id="base-url-field" class="field" hidden>
         <div class="field-label"><label for="base-url">API 주소</label></div>
-        <input id="base-url" type="url" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false">
-        <p class="field-hint">OpenAI 호환 API의 기본 주소로, /chat/completions 앞부분까지 적습니다. 브라우저에서 바로 호출하는 것(CORS)을 허용하는 API만 쓸 수 있습니다.</p>
+        <input id="base-url" type="text" inputmode="url" placeholder="https://api.example.com/v1" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <p id="base-url-hint" class="field-hint">OpenAI 호환 API의 기본 주소로, /chat/completions 앞부분까지 적습니다. 브라우저에서 바로 호출하는 것(CORS)을 허용하는 API만 쓸 수 있습니다.</p>
+        <p id="local-hint" class="field-hint" hidden>서버의 IP 주소:포트만 적어도 됩니다. http://와 /v1은 자동으로 붙습니다.</p>
+        <details id="local-help" class="local-help" hidden>
+          <summary>서버 설정 방법</summary>
+          <p>서버가 이 사이트(<code data-origin></code>)에서 오는 요청을 허용(CORS)해야 합니다.</p>
+          <ul>
+            <li><b>Ollama</b> · 포트 11434: <code>OLLAMA_ORIGINS=<span data-origin></span> ollama serve</code>로 띄웁니다. 문맥 길이가 짧으면 번역이 잘리니 <code>OLLAMA_CONTEXT_LENGTH=8192</code>도 함께 주세요.</li>
+            <li><b>LM Studio</b> · 포트 1234: Developer 탭의 서버 설정에서 ‘Enable CORS’를 켭니다.</li>
+            <li><b>llama.cpp</b> · 포트 8080: <code>llama-server -m 모델.gguf -c 8192</code>. CORS는 기본으로 허용합니다.</li>
+            <li><b>vLLM</b> · 포트 8000: <code>vllm serve 모델</code>. CORS는 기본으로 허용합니다.</li>
+          </ul>
+          <p>다른 컴퓨터의 서버라면 외부 접속을 받도록 띄웁니다. Ollama는 <code>OLLAMA_HOST=0.0.0.0</code>, LM Studio는 ‘Serve on Local Network’, llama.cpp는 <code>--host 0.0.0.0</code>을 씁니다.</p>
+          <p>처음 연결할 때 Chrome이 로컬 네트워크 접근 권한을 물으면 허용하세요. https로 연 이 페이지는 공용 IP의 http 서버에 연결할 수 없으니, 그런 서버는 SSH 터널로 localhost에 이어 주세요.</p>
+        </details>
       </div>
 
       <div class="field">
-        <div class="field-label"><label for="api-key">API 키</label><a id="key-link" target="_blank" rel="noopener noreferrer">키 발급받기 ↗</a></div>
+        <div class="field-label"><label for="api-key">API 키 <span id="key-optional" class="optional" hidden>선택</span></label><a id="key-link" target="_blank" rel="noopener noreferrer">키 발급받기 ↗</a></div>
         <div class="row">
           <input id="api-key" type="password" autocomplete="off" spellcheck="false">
           <button id="toggle-key" class="btn" type="button">보기</button>

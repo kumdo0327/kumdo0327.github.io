@@ -1,8 +1,9 @@
 // Calls LLM APIs straight from the browser and streams the reply text back.
-// Claude, OpenAI and Gemini use their own APIs; MiniMax, DeepSeek and the rest
-// go through the OpenAI-compatible /chat/completions format. Every API here
-// allows cross-origin requests, so no server sits in between: the API key goes
-// from this page to the provider only.
+// Claude, OpenAI and Gemini use their own APIs; MiniMax, DeepSeek and the rest,
+// and servers on the reader's own computer or network (Ollama, LM Studio,
+// llama.cpp…), go through the OpenAI-compatible /chat/completions format. Every
+// API here allows cross-origin requests, so no server sits in between: the API
+// key goes from this page to the provider only.
 
 const CLAUDE_VERSION = '2026-10-21';
 // Claude models that take output_config.effort.
@@ -11,23 +12,32 @@ const CLAUDE_EFFORT = /^claude-(opus-(4-[5-9]|[5-9])|sonnet-(4-[6-9]|[5-9])|haik
 const CLAUDE_FALLBACK = new Set(['claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5']);
 
 const trimSlash = url => url.replace(/\/+$/, '');
+// The Authorization header, left out when there is no key (servers that need none).
+const bearer = apiKey => (apiKey ? { authorization: `Bearer ${apiKey}` } : {});
 // Newest first, for APIs that date their models; others keep the API's order.
 const newestFirst = (items, date) => items.slice().sort((a, b) => (date(b) || 0) - (date(a) || 0));
 
 /**
  * A provider that speaks the OpenAI Chat Completions format at `baseUrl`.
  * `tune(model)` returns provider-specific request fields that keep translation
- * fast; they are dropped automatically if the API rejects them.
+ * fast; they are dropped automatically if the API rejects them. `limits`
+ * overrides how much the translator sends at once (see translate.js).
  */
-function compatible({ label, name = label, baseUrl = '', keyUrl = '', models = [], tune }) {
+function compatible({
+  label, name = label, group = 'compatible', baseUrl = '', keyUrl = '', keyPlaceholder = 'API 키', keyOptional = false,
+  models = [], limits, tune,
+}) {
   return {
     label,
     name, // used in messages
-    group: 'compatible',
+    group, // section of the provider menu
+    compatible: true,
     baseUrl,
-    keyPlaceholder: 'API 키',
+    keyPlaceholder,
+    keyOptional,
     keyUrl,
     models,
+    limits,
     thinkTags: true,
 
     request({ apiKey, model, baseUrl, system, prompt, tuned }) {
@@ -39,7 +49,7 @@ function compatible({ label, name = label, baseUrl = '', keyUrl = '', models = [
       };
       return {
         url: `${trimSlash(baseUrl)}/chat/completions`,
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
+        headers: { 'content-type': 'application/json', ...bearer(apiKey) },
         body,
       };
     },
@@ -57,7 +67,7 @@ function compatible({ label, name = label, baseUrl = '', keyUrl = '', models = [
       return choice?.delta?.content || choice?.message?.content || '';
     },
 
-    modelsRequest: (apiKey, baseUrl) => ({ url: `${trimSlash(baseUrl)}/models`, headers: { authorization: `Bearer ${apiKey}` } }),
+    modelsRequest: (apiKey, baseUrl) => ({ url: `${trimSlash(baseUrl)}/models`, headers: bearer(apiKey) }),
     parseModels: json => newestFirst(json.data || [], m => m.created).map(m => m.id).filter(Boolean),
   };
 }
@@ -236,7 +246,19 @@ export const PROVIDERS = {
   openrouter: compatible({ label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', keyUrl: 'https://openrouter.ai/settings/keys' }),
   upstage: compatible({ label: 'Upstage Solar', baseUrl: 'https://api.upstage.ai/v1', keyUrl: 'https://console.upstage.ai/api-keys' }),
   together: compatible({ label: 'Together AI', baseUrl: 'https://api.together.xyz/v1', keyUrl: 'https://api.together.ai/settings/api-keys' }),
-  custom: compatible({ label: '직접 입력 (OpenAI 호환)', name: 'API' }),
+  custom: compatible({ label: '직접 입력 (OpenAI 호환)', name: 'API', keyOptional: true }),
+  // Ollama, LM Studio, llama.cpp, vLLM and the like, on this computer or the local network.
+  local: compatible({
+    label: '로컬 서버 (Ollama, LM Studio 등)',
+    name: '로컬 서버',
+    group: 'local',
+    keyPlaceholder: '서버에 키를 설정했을 때만 입력',
+    keyOptional: true,
+    // Local models often run with a short context window, answering one request at a time.
+    limits: { batchChars: 3000, concurrency: 1, glossaryChars: 16_000 },
+    // Qwen-style models think at length before answering unless told not to; translation needs no thinking.
+    tune: () => ({ chat_template_kwargs: { enable_thinking: false } }),
+  }),
 };
 
 export class ApiError extends Error {
@@ -261,10 +283,113 @@ const sleep = (ms, signal) => new Promise((resolve, reject) => {
   }, { once: true });
 });
 
-const connectError = (label, err) => new ApiError(
-  `${label}에 연결하지 못했습니다 (${err.message}). API 주소가 맞는지, 그 API가 브라우저에서 바로 호출하는 것(CORS)을 허용하는지 확인하세요.`,
-  { fatal: true },
-);
+// ---------------------------------------------------------------- addresses
+
+const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
+const bareHost = hostname => hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+const isIpAddress = hostname => IPV4.test(bareHost(hostname)) || hostname.startsWith('[');
+const isLoopbackName = host => host === 'localhost' || host.endsWith('.localhost');
+
+/** Hosts on this computer or the local network: IP addresses, one-word names and local-only domains. */
+function isNearbyHost(hostname) {
+  const host = bareHost(hostname);
+  return isIpAddress(hostname) || !host.includes('.') || /\.(localhost|local|lan|home|internal|intranet|corp|private|home\.arpa)$/.test(host);
+}
+
+/** Public IPv4 addresses and global IPv6 ones (2000::/3), as far as the address alone tells. */
+function isPublicIp(hostname) {
+  const host = bareHost(hostname);
+  if (IPV4.test(host)) {
+    const [a, b] = host.split('.').map(Number);
+    const reserved = a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254)
+      || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168);
+    return !reserved;
+  }
+  return hostname.startsWith('[') && /^[23][0-9a-f]{0,3}:/.test(host);
+}
+
+/**
+ * Completes an API address as people type it: "192.168.0.10:11434" becomes
+ * "http://192.168.0.10:11434/v1". An address on this computer or the local
+ * network gets http and the /v1 path local servers use; any other address
+ * without a scheme gets https. Returns null if the text is not an address.
+ */
+export function normalizeBaseUrl(input) {
+  let text = input.trim();
+  if (!text) return '';
+  if (/\s/.test(text)) return null; // Chrome would take "foo bar" as the host foo%20bar
+  if (!/^[a-z][a-z\d+.-]*:\/\//i.test(text)) {
+    let host;
+    try {
+      host = new URL(`http://${text}`).hostname;
+    } catch {
+      return null;
+    }
+    text = `${isNearbyHost(host) ? 'http' : 'https'}://${text}`;
+  }
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return null;
+  }
+  if (!/^https?:$/.test(url.protocol) || !url.hostname || url.hostname.includes('%')) return null;
+  // Servers say they listen on 0.0.0.0 ("every interface"), which browsers won't connect to.
+  if (url.hostname === '0.0.0.0') url.hostname = '127.0.0.1';
+  if (url.hostname === '[::]') url.hostname = '[::1]';
+  let path = url.pathname.replace(/\/+$/, '').replace(/\/(chat\/completions|models)$/i, '');
+  if (!path && isNearbyHost(url.hostname)) path = '/v1';
+  return url.origin + path;
+}
+
+/** Why the browser won't let this page call `url`, or '' if it will. */
+function blockedReason(url) {
+  // An https page can't call http on a public address: browsers block it as mixed content.
+  // Addresses on this computer or the local network are allowed (Chrome asks the reader first).
+  if (globalThis.location?.protocol !== 'https:' || url.protocol !== 'http:' || !isPublicIp(url.hostname)) return '';
+  const port = url.port || '80';
+  return `https로 연 이 페이지에서는 공용 IP의 http 주소(${url.host})에 연결할 수 없습니다. 브라우저가 암호화되지 않은 연결을 막습니다. `
+    + `이 컴퓨터에서 도는 서버라면 API 주소를 localhost:${port}로 바꾸고, 다른 컴퓨터의 서버라면 https를 붙이거나 `
+    + `SSH 터널(ssh -L ${port}:localhost:${port} 사용자@${url.hostname})을 연 뒤 localhost:${port}를 쓰세요.`;
+}
+
+/**
+ * fetch() for API requests. Refuses up front what the browser would block,
+ * and declares an http server named by host name as being on the local network:
+ * Chrome lets an https page reach such a server only when it knows the server
+ * is local, which IP addresses, localhost and .local names show by themselves
+ * (Local Network Access).
+ */
+function send(address, init) {
+  let url;
+  try {
+    url = new URL(address);
+  } catch {
+    throw new ApiError(`API 주소가 올바르지 않습니다: ${address}`, { fatal: true });
+  }
+  const blocked = blockedReason(url);
+  if (blocked) throw new ApiError(blocked, { fatal: true });
+  const host = bareHost(url.hostname);
+  const declare = globalThis.location?.protocol === 'https:' && url.protocol === 'http:'
+    && !isIpAddress(url.hostname) && !isLoopbackName(host) && !host.endsWith('.local');
+  return fetch(url, declare ? { ...init, targetAddressSpace: 'local' } : init);
+}
+
+function connectError(api, address, err) {
+  const url = new URL(address); // send() has checked it
+  if (api.compatible && isNearbyHost(url.hostname)) {
+    return new ApiError(
+      `${url.host}의 서버에 연결하지 못했습니다 (${err.message}). 서버가 켜져 있고 주소와 포트가 맞는지, `
+        + `서버가 이 사이트(${globalThis.location?.origin})의 요청을 허용(CORS)하는지, 브라우저가 로컬 네트워크 접근 권한을 물었다면 허용했는지 확인하세요. `
+        + '설정의 ‘서버 설정 방법’에 서버별 안내가 있습니다.',
+      { fatal: true },
+    );
+  }
+  return new ApiError(
+    `${api.name ?? api.label}에 연결하지 못했습니다 (${err.message}). API 주소가 맞는지, 그 API가 브라우저에서 바로 호출하는 것(CORS)을 허용하는지 확인하세요.`,
+    { fatal: true },
+  );
+}
 
 /**
  * Sends one prompt and calls onText(chunk) as the reply streams in.
@@ -278,11 +403,11 @@ export async function streamCompletion({ provider, apiKey, model, baseUrl, syste
     const req = api.request({ apiKey, model, baseUrl, system, prompt, tuned });
     let res;
     try {
-      res = await fetch(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body), signal });
+      res = await send(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body), signal });
     } catch (err) {
-      if (signal?.aborted) throw err;
+      if (signal?.aborted || err instanceof ApiError) throw err;
       // Failing twice in a row is usually a wrong address or an API that blocks browsers, not a blip.
-      if (attempt >= 1) throw connectError(api.name ?? api.label, err);
+      if (attempt >= 1) throw connectError(api, req.url, err);
       await sleep(2000, signal);
       continue;
     }
@@ -305,7 +430,7 @@ export async function streamCompletion({ provider, apiKey, model, baseUrl, syste
     }
     // An older or newer model may not take the effort/thinking setting; send the plain request instead.
     if (res.status === 400 || error.status === 400) {
-      if (tuned && /effort|thinking|reasoning|fallback|output_config|beta|param/i.test(error.message)) {
+      if (tuned && /effort|thinking|reasoning|fallback|output_config|beta|param|kwargs|template|unrecognized|unknown/i.test(error.message)) {
         tuned = false;
         continue;
       }
@@ -442,9 +567,9 @@ export async function listModels(provider, apiKey, baseUrl) {
   const { url, headers } = api.modelsRequest(apiKey, baseUrl);
   let res;
   try {
-    res = await fetch(url, { headers });
+    res = await send(url, { headers });
   } catch (err) {
-    throw connectError(api.name ?? api.label, err);
+    throw err instanceof ApiError ? err : connectError(api, url, err);
   }
   if (!res.ok) throw await toApiError(res, api);
   return api.parseModels(await res.json());

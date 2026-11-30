@@ -4,11 +4,14 @@
 // Each request also carries some context (the abstract, the section, the paragraph
 // before), and a translation that slips into another script is asked for once more.
 
-import { streamCompletion } from './llm.js';
+import { PROVIDERS, streamCompletion } from './llm.js';
 
-const MAX_BATCH_CHARS = 6000;
-const CONCURRENCY = 3;
-const GLOSSARY_SOURCE_CHARS = 120_000; // paper text sent when building the glossary
+// How much goes out at once. A provider can lower these (local servers do).
+const LIMITS = {
+  batchChars: 6000, // source text per request
+  concurrency: 3, // requests in flight
+  glossaryChars: 120_000, // paper text sent when building the glossary
+};
 const GLOSSARY_MAX_TERMS = 40;
 const MARKER = /\[\[\s*(p\d+)\s*\]\]/g;
 const ROLE_NAMES = { title: 'title', heading: 'heading', caption: 'caption', list: 'list item' };
@@ -21,6 +24,8 @@ const FOREIGN_SCRIPTS = {
   'Traditional Chinese': /[\u3040-\u30FF\uAC00-\uD7A3]/g,
 };
 const CJK_SCRIPTS = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7A3]/g; // for languages written in Latin script
+
+const limitsFor = settings => ({ ...LIMITS, ...PROVIDERS[settings.provider]?.limits });
 
 const readerNotes = notes => (notes.trim() ? `\n\nInstructions from the reader, which take precedence:\n${notes.trim()}` : '');
 
@@ -96,7 +101,7 @@ export async function makeGlossary({ paragraphs, title, settings, signal }) {
 - Add a short note, under 20 words, on what the term means in this paper. Write the notes entirely in ${language}.
 - Reply with only a JSON array, in order of first appearance:
 [{"term": "...", "translation": "...", "note": "..."}]${readerNotes(notes)}`;
-  const text = paragraphs.map(p => p.text).join('\n\n').slice(0, GLOSSARY_SOURCE_CHARS);
+  const text = paragraphs.map(p => p.text).join('\n\n').slice(0, limitsFor(settings).glossaryChars);
   const reply = await streamCompletion({
     provider,
     apiKey: keys[provider],
@@ -188,9 +193,10 @@ export class Translator extends EventTarget {
     this.position = new Map(document.map((p, i) => [p.id, i]));
     this.abstractParagraph = findAbstract(document);
     this.settings = structuredClone(settings); // later edits in the settings dialog don't affect a run
+    this.limits = limitsFor(this.settings);
     this.glossary = glossary;
     this.glossarySource = glossarySource;
-    this.queue = makeBatches(paragraphs);
+    this.queue = makeBatches(paragraphs, this.limits.batchChars);
     this.pending = new Set(paragraphs.map(p => p.id));
     this.working = new Set();
     this.focusPage = 0;
@@ -216,7 +222,7 @@ export class Translator extends EventTarget {
   add(paragraphs) {
     const fresh = paragraphs.filter(p => !this.pending.has(p.id));
     for (const p of fresh) this.pending.add(p.id);
-    this.queue.push(...makeBatches(fresh));
+    this.queue.push(...makeBatches(fresh, this.limits.batchChars));
     if (this.started) this.spawn();
     this.emit('progress');
   }
@@ -228,7 +234,7 @@ export class Translator extends EventTarget {
   }
 
   spawn() {
-    while (!this.abort.signal.aborted && this.workers < CONCURRENCY && this.queue.length) {
+    while (!this.abort.signal.aborted && this.workers < this.limits.concurrency && this.queue.length) {
       this.workers++;
       this.worker().finally(() => {
         if (--this.workers === 0) this.finish();
@@ -344,7 +350,7 @@ export class Translator extends EventTarget {
       const missing = batch.paras.filter(p => !parser.seen.has(p.id));
       // A failed second attempt leaves the first translation in place.
       if (missing.length && batch.earlier) this.settle(missing);
-      else if (missing.length) this.retry({ ...batch, paras: missing }, '일부 문단의 번역이 빠졌습니다.');
+      else if (missing.length) this.retry({ ...batch, paras: missing }, '일부 문단의 번역이 빠졌습니다.', { split: batch.paras.length > 1 });
     } catch (err) {
       if (this.abort.signal.aborted) return;
       const missing = batch.paras.filter(p => !parser.seen.has(p.id));
@@ -367,9 +373,16 @@ export class Translator extends EventTarget {
     }
   }
 
-  retry(batch, message) {
+  /**
+   * Sends a batch once more. With `split` (the model skipped some paragraphs of a
+   * longer request), those skipped twice get a last try one at a time, which
+   * smaller models follow more reliably.
+   */
+  retry(batch, message, { split = false } = {}) {
     if (batch.attempt < 1) this.queue.push({ ...batch, attempt: batch.attempt + 1 });
-    else this.fail(batch.paras, message);
+    else if (split) {
+      for (const p of batch.paras) this.queue.push({ page: batch.page, paras: [p], chars: p.text.length, attempt: 1 });
+    } else this.fail(batch.paras, message);
   }
 
   fail(paras, message) {
@@ -386,11 +399,11 @@ export class Translator extends EventTarget {
   }
 }
 
-function makeBatches(paragraphs) {
+function makeBatches(paragraphs, maxChars) {
   const batches = [];
   let batch = null;
   for (const p of paragraphs) {
-    if (!batch || batch.page !== p.page || batch.chars + p.text.length > MAX_BATCH_CHARS) {
+    if (!batch || batch.page !== p.page || batch.chars + p.text.length > maxChars) {
       batch = { page: p.page, paras: [], chars: 0, attempt: 0 };
       batches.push(batch);
     }

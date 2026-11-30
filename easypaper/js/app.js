@@ -4,7 +4,7 @@
 // Keep this version in sync with the integrity entry in index.html.
 import * as pdfjs from 'https://cdn.jsdelivr.net/npm/pdfjs-dist@6.5.438/build/pdf.min.mjs';
 import { pageLines, buildParagraphs } from './segment.js';
-import { PROVIDERS, listModels } from './llm.js';
+import { PROVIDERS, listModels, normalizeBaseUrl } from './llm.js';
 import { Translator } from './translate.js';
 import * as store from './store.js';
 
@@ -45,12 +45,27 @@ let loadCount = 0;
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const pct = (v, total) => `${(v / total) * 100}%`;
-const isCompatible = id => PROVIDERS[id].group === 'compatible';
+const isCompatible = id => Boolean(PROVIDERS[id].compatible);
 
-/** A key, a model and, for OpenAI-compatible APIs, an address are all filled in. */
+/** A key (unless the provider needs none), a model and, for OpenAI-compatible APIs, an address are all filled in. */
 function isReady() {
   const id = settings.provider;
-  return Boolean(settings.keys[id]?.trim() && settings.models[id]?.trim() && (!isCompatible(id) || settings.baseUrls[id]?.trim()));
+  const api = PROVIDERS[id];
+  return Boolean((api.keyOptional || settings.keys[id]?.trim()) && settings.models[id]?.trim() && (!api.compatible || settings.baseUrls[id]?.trim()));
+}
+
+/** What the settings ask for, in messages that send the reader there. */
+const setupNeeded = () => (PROVIDERS[settings.provider].keyOptional ? 'API 주소와 모델' : 'API 키와 모델');
+
+/** The provider as the start screen names it; a local server by its address. */
+function providerTitle() {
+  const api = PROVIDERS[settings.provider];
+  if (api.group !== 'local') return api.label;
+  try {
+    return `${api.name} ${new URL(settings.baseUrls[settings.provider]).host}`;
+  } catch {
+    return api.name;
+  }
 }
 
 // ---------------------------------------------------------------- document
@@ -332,7 +347,7 @@ async function startTranslation({ only = null, glossaryOnly = false } = {}) {
   if (!doc) return;
   if (!isReady()) {
     openSettings();
-    toast('먼저 API 키와 모델을 입력하세요.');
+    toast(`먼저 ${setupNeeded()}을 입력하세요.`);
     return;
   }
   if (translator) {
@@ -420,7 +435,7 @@ async function retranslateAll() {
   if (!doc || translator) return;
   if (!isReady()) {
     openSettings();
-    toast('먼저 API 키와 모델을 입력하세요.');
+    toast(`먼저 ${setupNeeded()}을 입력하세요.`);
     return;
   }
   if (!confirm('이 논문의 모든 문단과 용어집을 새로 번역합니다. API 비용이 다시 듭니다. 계속할까요?')) return;
@@ -453,8 +468,8 @@ function updateProgress() {
   $('glossary-btn').disabled = !doc;
   $('glossary-make').disabled = Boolean(translator);
   ui.keyState.textContent = isReady()
-    ? `${PROVIDERS[settings.provider].label} · ${settings.models[settings.provider]} 사용`
-    : 'API 키를 아직 입력하지 않았습니다.';
+    ? `${providerTitle()} · ${settings.models[settings.provider]} 사용`
+    : `${setupNeeded()}을 아직 입력하지 않았습니다.`;
 }
 
 function setStatus(text) {
@@ -512,7 +527,7 @@ function fillTip() {
 function tipStatus(id) {
   if (translator?.working.has(id)) return '번역하는 중…';
   if (translator?.pending.has(id)) return '번역 대기 중…';
-  if (!isReady()) return '오른쪽 위 설정에서 API 키와 모델을 입력한 뒤 ‘번역 시작’을 누르세요.';
+  if (!isReady()) return `오른쪽 위 설정에서 ${setupNeeded()}을 입력한 뒤 ‘번역 시작’을 누르세요.`;
   return '아직 번역하지 않은 문단입니다. ‘번역 시작’을 누르세요.';
 }
 
@@ -617,9 +632,16 @@ function openSettings() {
 function fillProviderFields() {
   const id = draft.provider;
   const api = PROVIDERS[id];
+  const local = api.group === 'local';
   $('base-url-field').hidden = !isCompatible(id);
   $('base-url').required = isCompatible(id);
   $('base-url').value = draft.baseUrls[id] || '';
+  $('base-url').placeholder = local ? '192.168.0.10:11434 또는 localhost:11434' : 'https://api.example.com/v1';
+  checkAddress();
+  $('base-url-hint').hidden = local;
+  $('local-hint').hidden = !local;
+  $('local-help').hidden = !local;
+  $('key-optional').hidden = !api.keyOptional;
   $('api-key').value = draft.keys[id];
   $('api-key').placeholder = api.keyPlaceholder;
   $('key-link').hidden = !api.keyUrl;
@@ -632,7 +654,7 @@ function readProviderFields() {
   const id = draft.provider;
   draft.keys[id] = $('api-key').value.trim();
   draft.models[id] = $('model').value.trim();
-  if (isCompatible(id)) draft.baseUrls[id] = $('base-url').value.trim();
+  if (isCompatible(id)) draft.baseUrls[id] = normalizeBaseUrl($('base-url').value) ?? $('base-url').value.trim();
 }
 
 // Model lists fetched with "목록 불러오기", per provider, for this visit.
@@ -689,26 +711,54 @@ $('toggle-key').addEventListener('click', e => {
   e.currentTarget.textContent = input.type === 'password' ? '보기' : '숨기기';
 });
 
-$('load-models').addEventListener('click', async e => {
+/** Fetches the models the key (or the local server) offers into the model menu. `auto` leaves the focus where it is. */
+async function loadModels({ auto = false } = {}) {
+  const button = $('load-models');
+  if (button.disabled) return; // already loading
+  const provider = draft.provider;
   const key = $('api-key').value.trim();
-  const baseUrl = $('base-url').value.trim();
-  if (!key || (isCompatible(draft.provider) && !baseUrl)) {
-    toast(key ? '먼저 API 주소를 입력하세요.' : '먼저 API 키를 입력하세요.');
+  const baseUrl = isCompatible(provider) ? normalizeBaseUrl($('base-url').value) : '';
+  if (isCompatible(provider) && !baseUrl) {
+    toast(baseUrl === null ? 'API 주소의 형식이 올바르지 않습니다.' : '먼저 API 주소를 입력하세요.');
     return;
   }
-  const button = e.currentTarget;
+  if (!key && !PROVIDERS[provider].keyOptional) {
+    toast('먼저 API 키를 입력하세요.');
+    return;
+  }
   button.disabled = true;
   try {
-    const models = await listModels(draft.provider, key, baseUrl);
-    if (models.length) loadedModels.set(draft.provider, models);
-    setModelOptions(models.length ? models : PROVIDERS[draft.provider].models, $('model').value.trim());
-    $('model-select').focus();
+    const models = await listModels(provider, key, baseUrl);
+    if (models.length) loadedModels.set(provider, models);
+    if (draft.provider !== provider) return; // another provider was picked meanwhile
+    setModelOptions(models.length ? models : PROVIDERS[provider].models, $('model').value.trim());
+    if (!auto) $('model-select').focus();
     toast(`모델 ${models.length}개를 불러왔습니다. 목록에서 고르세요.`);
   } catch (err) {
     toast(err.message, { error: true });
   } finally {
     button.disabled = false;
   }
+}
+
+$('load-models').addEventListener('click', () => loadModels());
+
+/** Keeps the dialog from saving while the address field holds something that isn't an address. */
+function checkAddress() {
+  const input = $('base-url');
+  const bad = normalizeBaseUrl(input.value) === null;
+  input.setCustomValidity(bad ? 'API 주소의 형식이 올바르지 않습니다. 예: 192.168.0.10:11434, https://api.example.com/v1' : '');
+}
+
+// The address can be typed loosely ("192.168.0.10:11434"); it is written out in full when the field is left.
+$('base-url').addEventListener('input', checkAddress);
+
+$('base-url').addEventListener('change', e => {
+  const address = normalizeBaseUrl(e.target.value);
+  if (!address) return;
+  e.target.value = address;
+  // A local server needs no key, so its models can be listed right away.
+  if (PROVIDERS[draft.provider].group === 'local') loadModels({ auto: true });
 });
 
 $('clear-cache').addEventListener('click', async () => {
@@ -724,10 +774,13 @@ $('clear-cache').addEventListener('click', async () => {
   toast('저장된 번역과 용어집을 모두 지웠습니다.');
 });
 
+// The setup notes for local servers name the address they must let in (CORS).
+for (const el of document.querySelectorAll('[data-origin]')) el.textContent = location.origin;
+
 $('language').replaceChildren(...store.LANGUAGES.map(([value, label]) => new Option(label, value)));
 
-// The three native APIs first, then the OpenAI-compatible ones.
-$('provider').replaceChildren(...[['main', '주요 제공자'], ['compatible', 'OpenAI 호환 API']].map(([group, label]) => {
+// The three native APIs first, then the OpenAI-compatible ones and local servers.
+$('provider').replaceChildren(...[['main', '주요 제공자'], ['compatible', 'OpenAI 호환 API'], ['local', '내 컴퓨터·내부망']].map(([group, label]) => {
   const optgroup = document.createElement('optgroup');
   optgroup.label = label;
   for (const [id, p] of Object.entries(PROVIDERS)) if (p.group === group) optgroup.append(new Option(p.label, id));
